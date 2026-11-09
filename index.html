@@ -10232,6 +10232,14 @@ const DOC_VALID_TOL=1.00; // tolerancia por redondeo (MXN)
 const DOC_MES_ABR={ene:1,feb:2,mar:3,abr:4,may:5,jun:6,jul:7,ago:8,sep:9,oct:10,nov:11,dic:12};
 const _fmtMXN=v=>new Intl.NumberFormat('es-MX',{style:'currency',currency:'MXN',minimumFractionDigits:2}).format(v||0);
 const _normTxt=s=>String(s==null?'':s).normalize('NFD').replace(/[̀-ͯ]/g,'').toLowerCase().replace(/\s+/g,' ').trim();
+// Compara razones sociales ignorando puntuacion y forma societaria: sin esto
+// "Maquilas ... Roma, S.A. de C.V." y "MAQUILAS ... ROMA SA DE CV" se tomaban
+// como empresas distintas y se avisaba sin motivo.
+const _normEmpresa=s=>_normTxt(s)
+  .replace(/\./g,'').replace(/[,;:()]/g,' ').replace(/\s+/g,' ').trim()
+  .replace(/\s+de\s+(cv|rl)\b/g,'')
+  .replace(/\b(sapi|sab|sofom|enr|spr|srl|rl|sa|sc|ac|cv)\b/g,' ')
+  .replace(/\s+/g,' ').trim();
 
 function docValidacionRow(){return docCacheFin.find(d=>d.tipo==='validacion_base')||null;}
 
@@ -10326,7 +10334,7 @@ async function docSubirReporteCPQ(kind,mes,ejercicio,input){
     const mt=parsed.meta||{};
     if(mt.mes&&mt.anio&&(mt.mes!==mes||mt.anio!==ejercicio))
       throw new Error('El archivo es de '+DOC_MESES_L[mt.mes-1]+' '+mt.anio+' y lo estas subiendo en '+mesL+' '+ejercicio+'.');
-    const a=_normTxt(mt.empresa), b=_normTxt(docClienteActual.nombre);
+    const a=_normEmpresa(mt.empresa), b=_normEmpresa(docClienteActual.nombre);
     const avisoEmpresa=(a&&b&&!(a.includes(b)||b.includes(a)))
       ? 'El archivo indica la empresa "'+mt.empresa+'", distinta de "'+docClienteActual.nombre+'".' : '';
     if(avisoEmpresa&&!confirm(avisoEmpresa+'\n\n¿Guardarlo de todos modos?')){input.value='';return;}
@@ -10420,7 +10428,9 @@ async function docCifrasBaseTaxia(mes,ejercicio){
   const b=docCacheFin.find(d=>d.tipo==='balanza'&&d.mes===mes&&d.ejercicio===ejercicio);
   if(!b) throw new Error('No hay balanza cargada para '+DOC_MESES_L[mes-1]+' '+ejercicio+'.');
   if(String(b.archivo_ext||'').toLowerCase()!=='csv'||!b.archivo_url) throw new Error('La balanza base debe estar en CSV para poder validarse.');
-  if(!docClasifCache||!Object.keys(docClasifCache).length) await docCargarClasif();
+  // Siempre se recarga: una clasificacion en cache puede ser de antes de que el
+  // usuario la corrigiera, y entonces la validacion compara contra datos viejos.
+  await docCargarClasif();
   const tiene=docClasifCache&&Object.keys(docClasifCache).filter(k=>!k.endsWith('_cedulas')).length>0;
   if(!tiene) throw new Error('Clasifica primero el catálogo de cuentas de este cliente.');
   const r=await fetch(b.archivo_url,{headers:{'Authorization':'Bearer '+_authToken(),'apikey':SB_KEY}});
@@ -10478,7 +10488,15 @@ async function docGateBalanza(mes,ejercicio){
     if(bals.every(b=>b.mes===mes&&b.ejercicio===ejercicio)) return {ok:true};
     return {ok:false,msg:'Bloqueado: valida primero el mes base (ER y BG de CONTPAQi) antes de subir más balanzas.'};
   }
-  if(est==='invalida') return {ok:false,msg:'Bloqueado: el mes base no cuadra contra CONTPAQi. Corrige la clasificación y vuelve a validar.'};
+  if(est==='invalida'){
+    // Reemplazar la balanza DEL PROPIO mes base siempre debe permitirse: es el
+    // camino para corregirlo. Bloquearlo dejaba al usuario sin salida (no cuadra
+    // -> no deja subir la balanza corregida -> sigue sin cuadrar).
+    const _vb=docValidacionRow();
+    if(_vb&&_vb.cifras&&_vb.cifras.mes===mes&&_vb.cifras.ejercicio===ejercicio)
+      return {ok:true,revalidarDespues:true,aviso:'Reemplazando la balanza del mes base. Al terminar se revalida automáticamente.'};
+    return {ok:false,msg:'Bloqueado: el mes base ('+DOC_MESES_L[(_vb&&_vb.cifras?_vb.cifras.mes:1)-1]+') no cuadra contra CONTPAQi. Corrige ese mes antes de subir otros.'};
+  }
   // validada: revalidar en vivo (salvo que se esté reemplazando la propia balanza base)
   const v=docValidacionRow();
   if(v.cifras.mes===mes&&v.cifras.ejercicio===ejercicio) return {ok:true,revalidarDespues:true};
@@ -10554,10 +10572,20 @@ async function docValidarEnVivo(){
   res.innerHTML='<div style="font-size:12px;color:#888">Recalculando con la clasificación vigente…</div>';
   try{
     const r=await docRevalidarBase();
-    if(r&&r.lineas) docPintarValidacion(r.lineas,r.ok,r.avisos||[]);
-    else docPintarValidacion(v.cifras.lineas,v.cifras.ok,v.cifras.avisos||[]);
+    if(r&&r.lineas){ docPintarValidacion(r.lineas,r.ok,r.avisos||[]); return; }
+    throw new Error((r&&r.msg)||'docRevalidarBase no devolvió resultados.');
   }catch(e){
-    docPintarValidacion(v.cifras.lineas,v.cifras.ok,(v.cifras.avisos||[]).concat(['No se pudo recalcular en vivo: '+e.message]));
+    // Nunca pintar la foto archivada como si fuera el calculo de ahora: es
+    // indistinguible de un resultado real y oculta la causa del fallo.
+    res.innerHTML='<div style="background:#FCEBEB;color:#A32D2D;border-radius:8px;padding:10px 12px;font-size:12px;margin-bottom:8px">'+
+      '<b>No se pudo recalcular en vivo.</b><br>'+escD(e.message)+
+      '<br><span style="font-size:11px">La tabla de abajo es el <b>resultado archivado</b> de la última validación'+
+      (v.cifras.validado_en?(' del '+escD(String(v.cifras.validado_en).slice(0,10))):'')+
+      ', no el cálculo actual.</span></div><div id="vb-res-old"></div>';
+    const old=document.getElementById('vb-res-old');
+    if(old){ const tmp=document.createElement('div'); tmp.id='vb-res';
+      document.body.appendChild(tmp); docPintarValidacion(v.cifras.lineas,v.cifras.ok,v.cifras.avisos||[]);
+      old.innerHTML=tmp.innerHTML; tmp.remove(); }
   }
 }
 function docPintarValidacion(lineas,ok,avisos){
@@ -10590,7 +10618,7 @@ async function docEjecutarValidacion(){
     const avisos=[];
     [['Estado de Resultados',er.meta],['Balance General',bg.meta]].forEach(([n,mt])=>{
       if(mt.mes&&mt.anio&&(mt.mes!==mes||mt.anio!==ej)) throw new Error(n+' es de '+DOC_MESES_L[mt.mes-1]+' '+mt.anio+' y el mes base seleccionado es '+DOC_MESES_L[mes-1]+' '+ej+'.');
-      const a=_normTxt(mt.empresa), b=_normTxt(docClienteActual.nombre);
+      const a=_normEmpresa(mt.empresa), b=_normEmpresa(docClienteActual.nombre);
       if(a&&b&&!(a.includes(b)||b.includes(a))) avisos.push('El '+n+' indica la empresa "'+mt.empresa+'", que no coincide con "'+docClienteActual.nombre+'". Confirma que es el cliente correcto.');
     });
     const c=await docCifrasBaseTaxia(mes,ej);
@@ -10644,7 +10672,7 @@ async function docImportarBalanzaDocs(mes,ejercicio,btn){
 
   // Compuerta de validación del mes base (misma regla que la carga manual)
   const _gate=await docGateBalanza(mes,ejercicio);
-  if(!_gate.ok){docToast(_gate.msg,'err');docAbrirValidacion();return;}
+  if(!_gate.ok){docToast(_gate.msg,'err');const _v=docValidacionRow();docAbrirValidacion(_v&&_v.cifras?_v.cifras.mes:null,_v&&_v.cifras?_v.cifras.ejercicio:null);return;}
   if(_gate.aviso) docToast(_gate.aviso,'warn');
 
   const txtOrig=btn?btn.innerHTML:'';
@@ -10724,7 +10752,7 @@ async function docSubirBalanza(mes,ejercicio,input){
   const ext=file.name.split('.').pop().toLowerCase();
   // Compuerta: mes base validado contra CONTPAQi (bloqueo total)
   const _gate=await docGateBalanza(mes,ejercicio);
-  if(!_gate.ok){input.value='';docToast(_gate.msg,'err');docAbrirValidacion();return;}
+  if(!_gate.ok){input.value='';docToast(_gate.msg,'err');const _v=docValidacionRow();docAbrirValidacion(_v&&_v.cifras?_v.cifras.mes:null,_v&&_v.cifras?_v.cifras.ejercicio:null);return;}
   if(_gate.aviso) docToast(_gate.aviso,'warn');
   docToast('Subiendo balanza '+DOC_MESES_L[mes-1]+'...','warn');
   try{
