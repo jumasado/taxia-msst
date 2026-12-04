@@ -10051,7 +10051,7 @@ function docExtraerCSVConClasif(text, clasifMap){
   const header = splitCSV(rawLines[0]).map(h=>h.replace(/^"|"$/g,'').trim().toUpperCase());
   const norm = s=>s.normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/\s+/g,'');
 
-  let iC=0, iN=1, iSI=-1, iCargos=-1, iAbonos=-1, iSA=-1;
+  let iC=0, iN=1, iSI=-1, iCargos=-1, iAbonos=-1, iSA=-1, iNat=-1;
   header.forEach((h,i)=>{
     const hn=norm(h);
     if(['CODIGO','CUENTA','COD','NUMERODECUENTA'].includes(hn)) iC=i;
@@ -10062,6 +10062,10 @@ function docExtraerCSVConClasif(text, clasifMap){
     // El saldo inicial se usa para deducir si el saldo final venia de la columna
     // deudora o acreedora; sin el, esa deduccion no puede hacerse.
     if(/SALDOINICIAL|SALDOINI|SALDOANTERIOR|SALDO_INI/.test(hn)&&!/DEUDOR|ACREEDOR|PARAESTADOS/.test(hn)) iSI=i;
+    // La columna Naturaleza dice de que lado (deudor o acreedor) salio el saldo. Es el
+    // unico dato que resuelve el signo sin ambiguedad; la identidad no puede hacerlo
+    // en un mes sin movimientos, porque ahi las dos hipotesis la cumplen por igual.
+    if(/^NATURALEZA$|^NAT$/.test(hn)) iNat=i;
   });
   if(iCargos<0||iAbonos<0||iSA<0){
     const numericCols=new Set();
@@ -10142,12 +10146,27 @@ function docExtraerCSVConClasif(text, clasifMap){
       // solo una de las dos hipotesis sobre la columna del saldo inicial la cumple.
       const _saRaw=parseFloat((cols[iSA]||'').replace(/[$, ]/g,''))||0;
       const _si=(iSI>=0)?(parseFloat((cols[iSI]||'').replace(/[$, ]/g,''))||0):0;
-      const _cD=_si+cargos-abonos, _cA=cargos-abonos-_si;
-      let _sd;
-      if(Math.abs(Math.abs(_cD)-Math.abs(_saRaw))<0.02)      _sd=_cD;
-      else if(Math.abs(Math.abs(_cA)-Math.abs(_saRaw))<0.02) _sd=_cA;
-      else _sd=(cat==='resultado_acreedor')?-Math.abs(_saRaw):Math.abs(_saRaw);
-      const sa=(cat==='resultado_acreedor')?-_sd:_sd;
+      const _natTxt=(iNat>=0?(cols[iNat]||''):'').toUpperCase();
+      const _esAcre=cat==='resultado_acreedor';
+      let sa;
+      if(/^ACREE/.test(_natTxt)||/^DEUD/.test(_natTxt)){
+        // Caso firme: el archivo dice de que columna salio el saldo. El importe se
+        // lleva a la forma propia del rubro; un saldo contrario (una perdida
+        // cambiaria en productos financieros, un descuento sobre ventas) queda
+        // negativo y por tanto RESTA, que es lo correcto.
+        const _ladoAcre=/^ACREE/.test(_natTxt);
+        sa = (_ladoAcre===_esAcre) ? _saRaw : -_saRaw;
+      } else {
+        // Respaldo para archivos sin columna Naturaleza: se intenta deducir el lado
+        // con la identidad saldo_final = saldo_inicial +- (cargos - abonos). Ojo: en
+        // un mes sin movimientos la identidad es ambigua y puede errar el signo.
+        const _cD=_si+cargos-abonos, _cA=cargos-abonos-_si;
+        let _sd;
+        if(Math.abs(Math.abs(_cD)-Math.abs(_saRaw))<0.02)      _sd=_cD;
+        else if(Math.abs(Math.abs(_cA)-Math.abs(_saRaw))<0.02) _sd=_cA;
+        else _sd=_esAcre?-Math.abs(_saRaw):Math.abs(_saRaw);
+        sa = _esAcre ? -_sd : _sd;
+      }
       if(sa){ const ak=cat+'_acum'; acum[ak]=(acum[ak]||0)+sa; if(!acum.detalle_acum[subId])acum.detalle_acum[subId]=0; acum.detalle_acum[subId]+=sa; }
     } else {
       let valor=parseFloat((cols[iSA]||'').replace(/[$, ]/g,''))||0;
