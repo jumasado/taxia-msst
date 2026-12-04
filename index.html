@@ -10059,6 +10059,9 @@ function docExtraerCSVConClasif(text, clasifMap){
     if(/^CARGOS$|DEBITOS|MOVIMIENTODEBE/.test(hn)) iCargos=i;
     if(/^ABONOS$|CREDITOS|MOVIMIENTOHABER/.test(hn)) iAbonos=i;
     if(/SALDOACTUAL|SALDOFINAL|SALDO_ACT/.test(hn)&&!/DEUDOR|ACREEDOR|PARAESTADOS/.test(hn)) iSA=i;
+    // El saldo inicial se usa para deducir si el saldo final venia de la columna
+    // deudora o acreedora; sin el, esa deduccion no puede hacerse.
+    if(/SALDOINICIAL|SALDOINI|SALDOANTERIOR|SALDO_INI/.test(hn)&&!/DEUDOR|ACREEDOR|PARAESTADOS/.test(hn)) iSI=i;
   });
   if(iCargos<0||iAbonos<0||iSA<0){
     const numericCols=new Set();
@@ -10071,11 +10074,17 @@ function docExtraerCSVConClasif(text, clasifMap){
   }
   if(iSA<0) iSA=header.length-1;
 
-  // Jerarquía inferida del propio archivo: mayor = "XXXX-000", hijos = "XXXX-NNN"
+  // Jerarquía inferida del propio archivo: mayor = "XXXX-000", hijos = "XXXX-NNN".
+  // Admite 2 y 3 segmentos (101-0103 y 7100-001-000): con solo 2 segmentos los
+  // catalogos tipo NNNN-NNN-NNN quedaban sin jerarquia, no se detectaba que el
+  // mayor tenia hijas clasificadas y se sumaban mayor y subcuentas por duplicado.
   archivoHijos = {};
   { const _cods=[];
-    for(let i=1;i<rawLines.length;i++){ const c=(splitCSV(rawLines[i])[iC]||'').replace(/^"|"$/g,'').trim(); if(/^\d{3,6}-\d+$/.test(c)) _cods.push(c); }
-    _cods.forEach(c=>{ const p=c.split('-'); if(/^0+$/.test(p[0])||/^0+$/.test(p[1])) return; const m=p[0]+'-'+'0'.repeat(p[1].length); (archivoHijos[m]=archivoHijos[m]||[]).push(c); });
+    for(let i=1;i<rawLines.length;i++){ const c=(splitCSV(rawLines[i])[iC]||'').replace(/^"|"$/g,'').trim(); if(/^\d{3,6}(-\d+){1,2}$/.test(c)) _cods.push(c); }
+    _cods.forEach(c=>{ const p=c.split('-'); if(/^0+$/.test(p[0])) return;
+      if(p.slice(1).every(x=>/^0+$/.test(x))) return; // es el mayor, no un hijo
+      const m=p[0]+'-'+p.slice(1).map(x=>'0'.repeat(x.length)).join('-');
+      (archivoHijos[m]=archivoHijos[m]||[]).push(c); });
   }
 
   // Paso 1: detectar mayors con cuenta "XXX-0000"
@@ -10125,7 +10134,20 @@ function docExtraerCSVConClasif(text, clasifMap){
       const abonos=parseFloat((cols[iAbonos]||'').replace(/[$, ]/g,''))||0;
       const mov=cat==='resultado_acreedor'?(abonos-cargos):(cargos-abonos);
       if(mov){ acum[cat]+=mov; if(!acum.detalle[subId])acum.detalle[subId]=0; acum.detalle[subId]+=mov; }
-      const sa=Math.abs(parseFloat((cols[iSA]||'').replace(/[$, ]/g,''))||0);
+      // El CSV no dice de que columna salio el saldo (deudor o acreedor), y Math.abs()
+      // lo tomaba siempre en positivo: una cuenta de resultados con saldo contrario a
+      // su naturaleza (descuentos sobre ventas, gastos financieros netos acreedores)
+      // se sumaba en vez de restarse y el error salia duplicado.
+      // Se deduce con la identidad  saldo_final = saldo_inicial + cargos - abonos:
+      // solo una de las dos hipotesis sobre la columna del saldo inicial la cumple.
+      const _saRaw=parseFloat((cols[iSA]||'').replace(/[$, ]/g,''))||0;
+      const _si=(iSI>=0)?(parseFloat((cols[iSI]||'').replace(/[$, ]/g,''))||0):0;
+      const _cD=_si+cargos-abonos, _cA=cargos-abonos-_si;
+      let _sd;
+      if(Math.abs(Math.abs(_cD)-Math.abs(_saRaw))<0.02)      _sd=_cD;
+      else if(Math.abs(Math.abs(_cA)-Math.abs(_saRaw))<0.02) _sd=_cA;
+      else _sd=(cat==='resultado_acreedor')?-Math.abs(_saRaw):Math.abs(_saRaw);
+      const sa=(cat==='resultado_acreedor')?-_sd:_sd;
       if(sa){ const ak=cat+'_acum'; acum[ak]=(acum[ak]||0)+sa; if(!acum.detalle_acum[subId])acum.detalle_acum[subId]=0; acum.detalle_acum[subId]+=sa; }
     } else {
       let valor=parseFloat((cols[iSA]||'').replace(/[$, ]/g,''))||0;
